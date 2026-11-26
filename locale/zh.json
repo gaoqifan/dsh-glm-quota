@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GLM 套餐额度",
+    "description": "在输入框下方常驻显示 GLM Coding Plan 套餐额度，并为 Agent 提供 glm_quota 查询工具。"
+  }
+}

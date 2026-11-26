@@ -1,0 +1,30 @@
+{
+  "name": "@local/glm-quota",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "GLM Coding Plan quota: a composer widget plus the glm_quota agent tool, backed by the Zhipu usage monitor API",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gaoqifan/dsh-glm-quota.git"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md"],
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GLM Coding Plan Quota",
+    "description": "Shows the GLM Coding Plan quota below the composer and adds the glm_quota agent tool for on-demand queries."
+  }
+}

@@ -1,0 +1,4 @@
+- insert:
+    - id: glm-quota
+      name: '@local/glm-quota'
+      config: {}
