@@ -26,6 +26,7 @@ window.__ModuleLoader__.load({
       'Last 24h': '近 24 小时',
       '{calls} calls · {tokens} tokens': '{calls} 次调用 · {tokens} tokens',
       'Updated {time}': '更新于 {time}',
+      'Refresh failed. Showing data from {time}.': '刷新失败，显示的是 {time} 的数据。',
       'Query failed. Click to retry.': '查询失败，点击重试',
       'Loading…': '读取中…',
       'No quota data': '暂无额度数据',
@@ -80,6 +81,17 @@ window.__ModuleLoader__.load({
         fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round',
       }),
       h('path', { d: 'M13.6 2.4v3.2h-3.2z', fill: 'currentColor' }))
+
+    const WarnIcon = () => h('svg', {
+      width: 13, height: 13, viewBox: '0 0 16 16', 'aria-hidden': true,
+      style: { display: 'block', flexShrink: 0 },
+    },
+      h('path', {
+        d: 'M8 2.2 15 14H1z',
+        fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinejoin: 'round',
+      }),
+      h('path', { d: 'M8 6.2v3.4', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round' }),
+      h('circle', { cx: 8, cy: 11.9, r: 0.85, fill: 'currentColor' }))
 
     function Bar(props) {
       // Usage progress: the bar fills as the quota is consumed.
@@ -185,20 +197,32 @@ window.__ModuleLoader__.load({
         plan, five: pct(five?.usedPercent), week: pct(week?.usedPercent),
       })
 
+      // Data from an earlier successful load can outlive the key that fetched it.
+      // Once a refresh fails the numbers are no longer current, so the pill says so
+      // instead of keeping the old figures as if nothing had happened.
+      const stale = Boolean(error) && Boolean(data)
+      const updated = t('Updated {time}', { time: data ? fmtTime(data.fetchedAt) : '—' })
+      const staleNotice = stale
+        ? `${t('Refresh failed. Showing data from {time}.', { time: fmtTime(data.fetchedAt) })}\n${error}`
+        : null
+
+      // No data yet: show why. Host messages are already in the user's language
+      // and say where to fix the problem, so the real reason is worth the space.
       if (error && !data) {
+        const hint = error.length > 60 ? `${error.slice(0, 60)}…` : error
         return h('button', {
           type: 'button',
           onClick: () => { void load(true) },
+          title: `${error}\n${t('Query failed. Click to retry.')}`,
           style: {
             all: 'unset', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px',
-            fontSize: '12px', padding: '2px 8px', borderRadius: 999,
+            fontSize: '12px', padding: '2px 8px', borderRadius: 999, maxWidth: '100%',
             color: 'var(--dsw-alias-state-error-primary)',
             border: '1px solid var(--dsw-alias-border-l1)',
+            whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
           },
-        }, `${t('GLM quota')}: ${t('Query failed. Click to retry.')}`)
+        }, `${t('GLM quota')}: ${hint}`)
       }
-
-      const creditsText = () => ''
 
       const popover = open ? h('div', {
         role: 'dialog',
@@ -228,15 +252,23 @@ window.__ModuleLoader__.load({
           }, `${t('GLM Coding Plan')} · ${plan}`),
           h('span', {
             style: { color: CARD_TEXT_DIM, fontSize: '11px', marginLeft: 'auto' },
-          }, loading ? t('Loading…') : t('Updated {time}', { time: data ? fmtTime(data.fetchedAt) : '—' }))),
+          }, loading ? t('Loading…') : updated)),
+        stale ? h('div', {
+          role: 'alert',
+          style: { display: 'flex', flexDirection: 'column', gap: '2px' },
+        },
+          h('span', {
+            style: { color: 'var(--dsw-alias-state-warn-primary)', fontSize: '11px', lineHeight: '16px' },
+          }, t('Refresh failed. Showing data from {time}.', { time: fmtTime(data.fetchedAt) })),
+          h('span', { style: { color: CARD_TEXT_DIM, fontSize: '11px', lineHeight: '16px' } }, error)) : null,
         five ? h(BarRow, {
           label: t('5-hour quota'),
-          value: `${t('used {pct}', { pct: pct(five.usedPercent) })}${creditsText(five)}${five.nextResetTime ? ' · ' + t('Resets {time}', { time: five.nextResetTime }) : ''}`,
+          value: `${t('used {pct}', { pct: pct(five.usedPercent) })}${five.nextResetTime ? ' · ' + t('Resets {time}', { time: five.nextResetTime }) : ''}`,
           used: five.usedPercent,
         }) : null,
         week ? h(BarRow, {
           label: t('Weekly quota'),
-          value: `${t('used {pct}', { pct: pct(week.usedPercent) })}${creditsText(week)}${week.nextResetTime ? ' · ' + t('Resets {time}', { time: week.nextResetTime }) : ''}`,
+          value: `${t('used {pct}', { pct: pct(week.usedPercent) })}${week.nextResetTime ? ' · ' + t('Resets {time}', { time: week.nextResetTime }) : ''}`,
           used: week.usedPercent,
         }) : null,
         mcp ? h(LineRow, {
@@ -260,14 +292,14 @@ window.__ModuleLoader__.load({
           onClick: () => { setOpen(v => !v) },
           'aria-expanded': open,
           'aria-haspopup': 'dialog',
-          title: loading ? t('Loading…') : t('Updated {time}', { time: data ? fmtTime(data.fetchedAt) : '—' }),
+          title: stale ? staleNotice : loading ? t('Loading…') : updated,
           style: {
             all: 'unset', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px',
             padding: '2px 8px', borderRadius: 999, fontSize: '12px', lineHeight: '18px',
-            color: tone, backgroundColor: 'transparent',
+            color: stale ? 'var(--dsw-alias-state-warn-primary)' : tone, backgroundColor: 'transparent',
             border: '1px solid var(--dsw-alias-border-l1)',
           },
-        }, loading ? `${summary} …` : summary),
+        }, stale ? h(WarnIcon) : null, loading ? `${summary} …` : summary),
         h('button', {
           type: 'button',
           onClick: () => { void load(true) },

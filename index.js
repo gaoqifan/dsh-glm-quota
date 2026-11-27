@@ -12,21 +12,11 @@
 //   * the `glm_quota` agent tool (user asks any Bot "GLM 额度还有多少");
 //   * a same-origin /api/glm-quota route for the composer widget.
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
 
-export const inject = ['tools', 'connection']
+export const inject = ['tools', 'connection', 'credentials']
 
 const ROUTE = '/api/glm-quota'
 const TOOL_OUTPUT = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
-
-// Official plan credits (docs.bigmodel.cn/cn/coding-plan/overview, 2026-10):
-// Lite 2,000/10,000 · Pro 12,000/60,000 · Max 28,000/140,000 (5h / week).
-const PLAN_CREDITS = {
-  lite: { fiveHour: 2000, week: 10000 },
-  pro: { fiveHour: 12000, week: 60000 },
-  max: { fiveHour: 28000, week: 140000 },
-}
 
 function pad(n) { return String(n).padStart(2, '0') }
 
@@ -102,18 +92,6 @@ function normalizeQuota(data) {
       out.otherLimits.push(limit)
     }
   }
-  // Absolute credits are an estimate derived from the documented plan tables.
-  const credits = PLAN_CREDITS[out.plan]
-  if (credits) {
-    for (const [slot, limit] of [['fiveHour', credits.fiveHour], ['week', credits.week]]) {
-      const entry = out[slot]
-      if (entry && typeof entry.usedPercent === 'number') {
-        entry.totalCredits = limit
-        entry.usedCredits = Math.round(entry.usedPercent / 100 * limit)
-        entry.remainingCredits = limit - entry.usedCredits
-      }
-    }
-  }
   return out
 }
 
@@ -138,86 +116,121 @@ function normalizeUsage(modelData, toolData) {
   return usage
 }
 
-async function fetchMonitor(path, query, base, key, signal) {
+// Zhipu answers a call it cannot authenticate with HTTP 401/403, or with HTTP 200
+// and one of its 100x business codes: 1000 "身份验证失败" for a rejected key,
+// 1001 for a missing Authorization header.
+const AUTH_CODES = new Set([1000, 1001, 1002, 1004])
+
+async function fetchMonitor(path, query, base, key) {
   const url = `${base}/api/monitor/usage${path}${query ?? ''}`
   const res = await fetch(url, {
     headers: { Authorization: key, 'Accept-Language': 'en-US,en', 'Content-Type': 'application/json' },
-    signal,
   })
   const text = await res.text()
   let json
-  try { json = JSON.parse(text) } catch { throw new Error(`GLM 用量接口返回了非 JSON 内容（HTTP ${res.status}）`) }
-  if (!res.ok || json?.success === false || (json?.code !== undefined && json.code !== 200)) {
-    throw new Error(json?.msg || json?.error?.message || `GLM 用量接口请求失败（HTTP ${res.status}）`)
+  try { json = JSON.parse(text) } catch { json = undefined }
+  const rejected = json === undefined || !res.ok || json.success === false
+    || (json.code !== undefined && json.code !== 200)
+  if (rejected) {
+    const reason = json?.msg || json?.error?.message
+      || (json === undefined ? `GLM 用量接口返回了非 JSON 内容（HTTP ${res.status}）`
+        : `GLM 用量接口请求失败（HTTP ${res.status}）`)
+    // `auth` separates a bad key from an outage for explainFailure().
+    const auth = res.status === 401 || res.status === 403 || AUTH_CODES.has(Number(json?.code))
+    throw Object.assign(new Error(reason), { auth })
   }
   return json.data
 }
 
+// The key is the model provider's own, so when Zhipu refuses it the fix is in
+// DSH Settings → Models. A profile can list several references, so the message
+// names the one that supplied the rejected key.
+function explainFailure(error, source) {
+  const reason = error?.message ?? String(error)
+  if (!error?.auth) return new Error(`GLM 用量接口请求失败（引用名 ${source}）：${reason}`)
+  // Zhipu's own messages end with a full stop; drop it before adding ours.
+  const cause = reason.replace(/[。．.]+\s*$/, '')
+  return new Error(`智谱未接受 API Key（引用名 ${source}）：${cause}。请到 DSH「设置 → 模型」检查智谱（GLM）供应商的 API Key 是否有效。`)
+}
+
 export function apply(ctx, config = {}) {
-  const apiKeyEnvs = [
-    ...(Array.isArray(config.apiKeyEnvs) ? config.apiKeyEnvs : []),
-    config.apiKeyEnv,
-    'ZHIPU_API_KEY',
-    'ZAI_CODING_CN_API_KEY',
-  ].filter(Boolean)
   const base = (config.baseUrl || 'https://open.bigmodel.cn').replace(/\/+$/, '')
   const cacheMs = Math.max(0, Number(config.cacheSeconds ?? 120) * 1000)
 
-  // Environment first; $DSH_HOME/.env as the fallback, because the desktop Host
-  // does not merge that file into process.env.
-  const envFileKeys = () => {
-    try {
-      const home = process.env.DSH_HOME
-      if (!home) return {}
-      const text = readFileSync(join(home, '.env'), 'utf8')
-      const out = {}
-      for (const line of text.split(/\r?\n/)) {
-        const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line)
-        if (!match) continue
-        out[match[1]] = match[2].replace(/^["']|["']$/g, '')
-      }
-      return out
-    } catch { return {} }
+  // The key is the one the model provider itself uses, so it is stored in exactly
+  // one place: DSH Settings → Models. This plugin holds only the *reference name*
+  // (`apiKeyEnv` of the Zhipu model provider row) and resolves it through the
+  // DSH credential service, the same way model calls do. That service already
+  // layers the stored key over the process environment and `.env` files, so no
+  // secret is read or duplicated here.
+  const REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
+  const DEFAULT_REFS = ['ZAI_CODING_CN_API_KEY', 'ZHIPU_API_KEY']
+  const referenceNames = () => {
+    const names = []
+    const add = (name) => {
+      if (typeof name !== 'string') return
+      const trimmed = name.trim()
+      if (REF_PATTERN.test(trimmed) && !names.includes(trimmed)) names.push(trimmed)
+    }
+    add(config.apiKeyRef)
+    if (Array.isArray(config.apiKeyRefs)) config.apiKeyRefs.forEach(add)
+    DEFAULT_REFS.forEach(add)
+    return names
   }
 
-  const resolveKey = () => {
-    const fromFile = envFileKeys()
-    for (const name of apiKeyEnvs) {
-      const direct = process.env[name]
-      if (typeof direct === 'string' && direct.trim()) return { key: direct.trim(), env: name }
-      const loaded = fromFile[name]
-      if (typeof loaded === 'string' && loaded.trim()) return { key: loaded.trim(), env: `${name} ($DSH_HOME/.env)` }
+  // Per-operation resolution: a key rotated in Settings reaches the next query
+  // without a restart. The value never leaves the Host.
+  const resolveKey = async () => {
+    for (const name of referenceNames()) {
+      try {
+        const hit = await ctx.credentials.resolve(name)
+        const value = typeof hit === 'string' ? hit : hit?.value
+        if (typeof value === 'string' && value.trim()) {
+          return { key: value.trim(), source: name }
+        }
+      } catch { /* not configured under this name; try the next one */ }
     }
     return null
   }
 
-  let cache = undefined // { at, value }
+  let cache = undefined // { key, at, value }
   let inflight = undefined
 
+  // The cache entry records the key it was fetched with. A key that was removed
+  // or rotated in Settings therefore never keeps serving the old account's
+  // numbers: the entry is dropped and the next query is refused or refetched.
   const query = async (force = false) => {
+    const found = await resolveKey()
+    if (cache && (!found || cache.key !== found.key)) { cache = undefined; inflight = undefined }
+    if (!found) {
+      throw new Error(`未找到 GLM Coding Plan 的 API Key（已尝试引用名：${referenceNames().join('、')}）。请到 DSH「设置 → 模型」里为智谱（GLM）供应商填写 API Key；本插件与模型调用共用同一个 Key，无需在别处再保存一份。`)
+    }
     if (!force && cache && Date.now() - cache.at < cacheMs) return cache.value
     if (!force && inflight) return inflight
-    const found = resolveKey()
-    if (!found) {
-      throw new Error(`未找到 GLM Coding Plan 的 API Key：请在环境变量 ${[...new Set(apiKeyEnvs)].join(' 或 ')} 之一配置（$DSH_HOME/.env 中的 ZHIPU_API_KEY 会在启动时注入）。`)
-    }
     const { startTime, endTime } = splitTimeWindow()
     const query_ = `?startTime=${encodeURIComponent(startTime)}&endTime=${encodeURIComponent(endTime)}`
     inflight = (async () => {
-      const [quotaData, modelData, toolData] = await Promise.all([
-        fetchMonitor('/quota/limit', '', base, found.key).catch(error => { throw error }),
-        fetchMonitor('/model-usage', query_, base, found.key).catch(() => undefined),
-        fetchMonitor('/tool-usage', query_, base, found.key).catch(() => undefined),
-      ])
+      let quotaData, modelData, toolData
+      try {
+        ;[quotaData, modelData, toolData] = await Promise.all([
+          fetchMonitor('/quota/limit', '', base, found.key),
+          fetchMonitor('/model-usage', query_, base, found.key).catch(() => undefined),
+          fetchMonitor('/tool-usage', query_, base, found.key).catch(() => undefined),
+        ])
+      } catch (error) {
+        // A rejected key invalidates whatever an earlier key fetched.
+        cache = undefined
+        throw explainFailure(error, found.source)
+      }
       const value = {
         ok: true,
-        keyEnv: found.env,
+        keySource: found.source,
         base,
         quota: normalizeQuota(quotaData),
         usage: normalizeUsage(modelData, toolData),
         fetchedAt: new Date().toISOString(),
       }
-      cache = { at: Date.now(), value }
+      cache = { key: found.key, at: Date.now(), value }
       return value
     })()
     try {
@@ -234,15 +247,11 @@ export function apply(ctx, config = {}) {
     lines.push(`GLM Coding Plan 套餐：${(q.plan || '未知档位').toUpperCase()}`)
     if (q.fiveHour && typeof q.fiveHour.usedPercent === 'number') {
       const f = q.fiveHour
-      const credits = typeof f.totalCredits === 'number'
-        ? `（约 ${f.usedCredits.toLocaleString('en-US')}/${f.totalCredits.toLocaleString('en-US')} 积分）` : ''
-      lines.push(`5 小时额度：已用 ${f.usedPercent}%${credits}，剩余 ${f.remainingPercent}%${f.nextResetTime ? `，${f.nextResetTime} 重置` : ''}`)
+      lines.push(`5 小时额度：已用 ${f.usedPercent}%${f.nextResetTime ? `，${f.nextResetTime} 重置` : ''}`)
     }
     if (q.week && typeof q.week.usedPercent === 'number') {
       const w = q.week
-      const credits = typeof w.totalCredits === 'number'
-        ? `（约 ${w.usedCredits.toLocaleString('en-US')}/${w.totalCredits.toLocaleString('en-US')} 积分）` : ''
-      lines.push(`周额度：已用 ${w.usedPercent}%${credits}，剩余 ${w.remainingPercent}%${w.nextResetTime ? `，${w.nextResetTime} 重置` : ''}`)
+      lines.push(`周额度：已用 ${w.usedPercent}%${w.nextResetTime ? `，${w.nextResetTime} 重置` : ''}`)
     }
     if (q.mcp) {
       const m = q.mcp
@@ -264,7 +273,7 @@ export function apply(ctx, config = {}) {
   // One operation, two callers: the agent tool and the widget route share `query`.
   ctx.tools.register(defineTool({
     name: 'glm_quota',
-    description: 'Query the current GLM Coding Plan (Zhipu) subscription quota and usage: plan tier, the 5-hour and weekly quota used/remaining percent with reset times (and estimated credits), monthly MCP tool usage, and the last-24h token usage. Call it when the user asks about GLM / 智谱 套餐额度、余额或用量.',
+    description: 'Query the current GLM Coding Plan (Zhipu) subscription quota and usage: plan tier, the 5-hour and weekly quota used percent with reset times, monthly MCP tool usage, and the last-24h token usage. It uses the API key configured for the model provider in DSH Settings. Call it when the user asks about GLM / 智谱 套餐额度或用量.',
     parameters: {
       force: { type: 'boolean', description: 'Set true to skip the short cache and refresh from the API.' },
     },
